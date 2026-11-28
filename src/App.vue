@@ -323,6 +323,8 @@
           </div>
 
           <div
+            id="available-panes-tray"
+            ref="piecesTray"
             class="pieces-tray"
             :class="{
               'pieces-tray--return-target': drag && drag.fromBoard,
@@ -331,7 +333,7 @@
             :aria-disabled="isSolved"
             role="region"
             aria-label="Available panes"
-            tabindex="0"
+            :tabindex="piecesTrayTabIndex"
             @pointerdown="onTrayPointerDown"
           >
             <div
@@ -360,11 +362,32 @@
               Drag a pane off the board to return it to the bank.
             </div>
           </div>
+          <div
+            v-if="trayHasOverflow"
+            class="pieces-scrollbar"
+            role="scrollbar"
+            aria-label="Scroll available panes"
+            aria-controls="available-panes-tray"
+            aria-orientation="horizontal"
+            :aria-valuemin="0"
+            :aria-valuemax="100"
+            :aria-valuenow="trayScrollPercentage"
+            @pointerdown="startTrayScrollbarDrag"
+          >
+            <div
+              class="pieces-scrollbar-thumb"
+              :class="{ 'pieces-scrollbar-thumb--dragging': Boolean(trayScrollDrag) }"
+              :style="{
+                left: trayScrollThumbLeft + 'px',
+                width: trayScrollThumbWidth + 'px',
+              }"
+            ></div>
+          </div>
           <p class="tray-tip"><span aria-hidden="true">↗</span> Click or drag a pane to place; click the bank or release off the board to return it.</p>
         </section>
       </div>
     </main>
-    <v-dialog v-model="victoryDialog" max-width="420">
+    <v-dialog v-model="victoryDialog" max-width="420" persistent>
       <v-card class="victory-dialog">
         <v-card-title class="victory-dialog-title">
           <div style="margin-left: auto">Puzzle complete!</div>
@@ -401,7 +424,7 @@ const {
   getDailySeed,
 } = require('./puzzleGenerator');
 
-const DAILY_PROGRESS_STORAGE_KEY = 'panes.daily-progress.v1';
+const DAILY_PROGRESS_STORAGE_KEY = 'panes';
 
 function getHiddenCellIndices(seed, difficulty, rows, columns) {
   const rng = seedrandom(seed + ':hidden-cells:' + difficulty);
@@ -492,9 +515,40 @@ export default {
       hoveredCellIndex: null,
       victoryDialog: false,
       hiddenCellIndices: [],
+      trayScrollWidth: 0,
+      trayClientWidth: 0,
+      trayScrollLeft: 0,
+      trayScrollDrag: null,
     };
   },
   computed: {
+    piecesTrayTabIndex() {
+      const { width, height } = this.$vuetify.breakpoint;
+      return width <= 700 || (width <= 959 && height <= 500) ? -1 : 0;
+    },
+    trayHasOverflow() {
+      return this.trayScrollWidth > this.trayClientWidth + 1;
+    },
+    trayScrollThumbWidth() {
+      if (!this.trayClientWidth || !this.trayScrollWidth) return 0;
+      return Math.min(
+        this.trayClientWidth,
+        Math.max(44, this.trayClientWidth * this.trayClientWidth / this.trayScrollWidth),
+      );
+    },
+    trayScrollThumbLeft() {
+      const maxScroll = this.trayScrollWidth - this.trayClientWidth;
+      const thumbTravel = this.trayClientWidth - this.trayScrollThumbWidth;
+      return maxScroll > 0
+        ? this.trayScrollLeft / maxScroll * thumbTravel
+        : 0;
+    },
+    trayScrollPercentage() {
+      const maxScroll = this.trayScrollWidth - this.trayClientWidth;
+      return maxScroll > 0
+        ? Math.round(this.trayScrollLeft / maxScroll * 100)
+        : 0;
+    },
     boardRows() {
       return this.puzzle.dimensions.rows;
     },
@@ -620,13 +674,19 @@ export default {
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('pointercancel', this.onPointerCancel);
+    window.addEventListener('resize', this.updateTrayScrollMetrics);
+    this.updateTrayScrollMetrics();
     this.loadDailyProgress();
     this.createPuzzleSet(this.dailySeed);
+  },
+  updated() {
+    this.updateTrayScrollMetrics();
   },
   beforeDestroy() {
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerCancel);
+    window.removeEventListener('resize', this.updateTrayScrollMetrics);
     this.clearCollisionOutline();
   },
   methods: {
@@ -651,8 +711,8 @@ export default {
         : this.randomProgress[difficulty];
       const restored = this.restoreProgress(pieces, progress);
       this.placed = restored.placed;
-      this.placementOrder = restored.placementOrder;
-      this.placementSequence = restored.placementSequence;
+      this.placementOrder = {};
+      this.placementSequence = 0;
       this.lastStackSelection = null;
       this.drag = null;
       this.pendingPress = null;
@@ -714,7 +774,7 @@ export default {
     loadDailyProgress() {
       let serialized;
       try {
-        serialized = window.sessionStorage.getItem(DAILY_PROGRESS_STORAGE_KEY);
+        serialized = window.localStorage.getItem(DAILY_PROGRESS_STORAGE_KEY);
       } catch (error) {
         this.saveError = 'Could not read saved daily progress. ' + error.message;
         return;
@@ -724,7 +784,8 @@ export default {
       try {
         const saved = JSON.parse(serialized);
         if (!saved || saved.seed !== this.dailySeed) {
-          this.clearStoredDailyProgress();
+          this.dailyProgress = {};
+          this.saveDailyProgress();
           return;
         }
         if (!saved.difficulties || typeof saved.difficulties !== 'object') {
@@ -736,19 +797,8 @@ export default {
         this.saveError = 'Could not restore saved daily progress. ' + error.message;
       }
     },
-    clearStoredDailyProgress() {
-      try {
-        window.sessionStorage.removeItem(DAILY_PROGRESS_STORAGE_KEY);
-      } catch (error) {
-        this.saveError = 'Could not clear previous daily progress. ' + error.message;
-      }
-    },
     restoreProgress(pieces, progress) {
-      const restored = {
-        placed: {},
-        placementOrder: {},
-        placementSequence: 0,
-      };
+      const restored = { placed: {} };
       if (!progress || !progress.placed || typeof progress.placed !== 'object') {
         return restored;
       }
@@ -756,32 +806,28 @@ export default {
       pieces.forEach((piece) => {
         const position = progress.placed[piece.id];
         if (
-          !position
-          || !Number.isInteger(position.row)
-          || !Number.isInteger(position.col)
-          || position.row < 0
-          || position.col < 0
-          || position.row + piece.rows > this.boardRows
-          || position.col + piece.cols > this.boardColumns
+          !Array.isArray(position)
+          || position.length !== 2
+          || !Number.isInteger(position[0])
+          || !Number.isInteger(position[1])
+          || position[0] < 0
+          || position[1] < 0
+          || position[0] + piece.rows > this.boardRows
+          || position[1] + piece.cols > this.boardColumns
         ) {
           return;
         }
-        restored.placed[piece.id] = { row: position.row, col: position.col };
-        const savedOrder = progress.placementOrder
-          && progress.placementOrder[piece.id];
-        const order = Number.isInteger(savedOrder) && savedOrder > 0
-          ? savedOrder
-          : restored.placementSequence + 1;
-        restored.placementOrder[piece.id] = order;
-        restored.placementSequence = Math.max(restored.placementSequence, order);
+        restored.placed[piece.id] = { row: position[0], col: position[1] };
       });
       return restored;
     },
     saveActiveProgress() {
       const progress = {
-        placed: { ...this.placed },
-        placementOrder: { ...this.placementOrder },
-        placementSequence: this.placementSequence,
+        placed: Object.keys(this.placed).reduce((placed, pieceId) => {
+          const position = this.placed[pieceId];
+          placed[pieceId] = [position.row, position.col];
+          return placed;
+        }, {}),
         completed: this.isSolved,
       };
       if (this.mode === 'random') {
@@ -790,12 +836,15 @@ export default {
       }
 
       this.$set(this.dailyProgress, this.difficulty, progress);
+      this.saveDailyProgress();
+    },
+    saveDailyProgress() {
       try {
-        window.sessionStorage.setItem(
+        window.localStorage.setItem(
           DAILY_PROGRESS_STORAGE_KEY,
           JSON.stringify({
             seed: this.dailySeed,
-            difficulties: this.dailyProgress,
+            difficulties: { ...this.dailyProgress },
           }),
         );
         this.saveError = '';
@@ -810,7 +859,7 @@ export default {
       if (this.dailySeed !== dailySeed) {
         this.dailySeed = dailySeed;
         this.dailyProgress = {};
-        this.clearStoredDailyProgress();
+        this.saveDailyProgress();
       }
       this.randomProgress = {};
       this.victoryDialog = false;
@@ -906,6 +955,42 @@ export default {
         event.preventDefault();
       }
     },
+    updateTrayScrollMetrics() {
+      const tray = this.$refs.piecesTray;
+      if (!tray) return;
+      if (this.trayScrollWidth !== tray.scrollWidth) this.trayScrollWidth = tray.scrollWidth;
+      if (this.trayClientWidth !== tray.clientWidth) this.trayClientWidth = tray.clientWidth;
+      if (this.trayScrollLeft !== tray.scrollLeft) this.trayScrollLeft = tray.scrollLeft;
+    },
+    setTrayScrollLeft(scrollLeft) {
+      const tray = this.$refs.piecesTray;
+      if (!tray) return;
+      tray.scrollLeft = scrollLeft;
+      this.updateTrayScrollMetrics();
+    },
+    startTrayScrollbarDrag(event) {
+      if (event.button !== 0 || !this.trayHasOverflow) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.target.closest('.pieces-scrollbar-thumb')) {
+        const bounds = event.currentTarget.getBoundingClientRect();
+        const thumbTravel = this.trayClientWidth - this.trayScrollThumbWidth;
+        const scrollTravel = this.trayScrollWidth - this.trayClientWidth;
+        const thumbLeft = Math.max(
+          0,
+          Math.min(
+            thumbTravel,
+            event.clientX - bounds.left - this.trayScrollThumbWidth / 2,
+          ),
+        );
+        this.setTrayScrollLeft(thumbTravel > 0 ? thumbLeft / thumbTravel * scrollTravel : 0);
+      }
+      this.trayScrollDrag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startScrollLeft: this.trayScrollLeft,
+      };
+    },
     getStackAt(row, col) {
       return this.placedPieces
         .filter((piece) => {
@@ -923,7 +1008,9 @@ export default {
           if (firstMatchesFilter !== secondMatchesFilter) {
             return secondMatchesFilter ? 1 : -1;
           }
-          return this.placementOrder[second.id] - this.placementOrder[first.id];
+          const firstOrder = this.placementOrder[first.id] || 0;
+          const secondOrder = this.placementOrder[second.id] || 0;
+          return secondOrder - firstOrder;
         });
     },
     selectAtCell(row, col) {
@@ -1029,6 +1116,19 @@ export default {
       };
     },
     onPointerMove(event) {
+      if (this.trayScrollDrag) {
+        if (event.pointerId === this.trayScrollDrag.pointerId) {
+          const thumbTravel = this.trayClientWidth - this.trayScrollThumbWidth;
+          if (thumbTravel > 0) {
+            const scrollTravel = this.trayScrollWidth - this.trayClientWidth;
+            this.setTrayScrollLeft(
+              this.trayScrollDrag.startScrollLeft
+              + (event.clientX - this.trayScrollDrag.startX) * scrollTravel / thumbTravel,
+            );
+          }
+        }
+        return;
+      }
       if (this.isSolved) return;
       if (this.pendingPress) {
         const deltaX = event.clientX - this.pendingPress.x;
@@ -1058,6 +1158,10 @@ export default {
       this.drag.y = event.clientY;
     },
     onPointerUp(event) {
+      if (this.trayScrollDrag && event.pointerId === this.trayScrollDrag.pointerId) {
+        this.trayScrollDrag = null;
+        return;
+      }
       if (this.pendingPress) {
         const press = this.pendingPress;
         this.pendingPress = null;
@@ -1111,7 +1215,11 @@ export default {
         this.returnPieceToBank(drag.piece);
       }
     },
-    onPointerCancel() {
+    onPointerCancel(event) {
+      if (this.trayScrollDrag && event.pointerId === this.trayScrollDrag.pointerId) {
+        this.trayScrollDrag = null;
+        return;
+      }
       this.pendingPress = null;
       this.clickDrop = null;
       this.selectedPieceId = null;
@@ -2011,6 +2119,41 @@ button {
   touch-action: pan-y;
 }
 
+.pieces-scrollbar {
+  display: none;
+  touch-action: none;
+}
+
+.pieces-scrollbar:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.pieces-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  height: 32px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.pieces-scrollbar-thumb::before {
+  position: absolute;
+  inset: 12px 0;
+  border-radius: 4px;
+  background: #9aa68f;
+  content: "";
+}
+
+.pieces-scrollbar-thumb--dragging {
+  cursor: grabbing;
+}
+
+.pieces-scrollbar-thumb--dragging::before {
+  background: #718067;
+}
+
 @media (min-width: 1120px) {
   .pieces-tray {
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2294,13 +2437,19 @@ button {
     flex-flow: row nowrap;
     align-items: stretch;
     max-height: none;
-    overflow-x: auto;
+    overflow-x: hidden;
     overflow-y: hidden;
     padding: 4px;
     gap: 8px;
     overscroll-behavior-x: contain;
-    -webkit-overflow-scrolling: touch;
-    touch-action: pan-x;
+    touch-action: none;
+  }
+
+  .pieces-scrollbar {
+    display: block;
+    position: relative;
+    height: 32px;
+    margin-top: 4px;
   }
 
   .piece-card {
@@ -2308,16 +2457,11 @@ button {
     width: max-content;
     min-width: 76px;
     min-height: 78px;
-    touch-action: pan-x;
   }
 
   .piece-card-body {
     min-height: 58px;
     padding: 4px;
-  }
-
-  .pane-cell--tray {
-    touch-action: pan-x;
   }
 
   .tray-complete {

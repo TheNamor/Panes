@@ -15,12 +15,16 @@ overlapping cell picks up highlighted panes before dimmed panes while a color
 filter is active, preserving most-recently-placed order within each group.
 Repeated clicks cycle through the full stack.
 
-Daily progress for all difficulties is saved in tab-scoped session storage for
-the current New York date and restored when switching difficulties or
-reloading the tab. Placements are restored without Undo history. Random progress
-is kept only for the current app session, across difficulty switches, and is
-cleared when generating a new random puzzle or returning to Daily. Completed
-puzzles show the victory dialog again when revisited.
+Daily progress for all difficulties is saved in browser local storage under the
+`panes` key for the current New York date and restored when switching
+difficulties or reloading. Each saved difficulty contains its completion state
+and piece placements keyed by piece ID, with each position stored as
+`[row, col]`. Placements are restored without Undo history or placement-order
+history; most-recently-placed selection order applies only during the current
+visit to a puzzle. Random progress is kept only for the current app session,
+across difficulty switches, and is cleared when generating a new random puzzle
+or returning to Daily. Completed puzzles show the victory dialog again when
+revisited.
 
 Puzzles are generated at runtime. **Daily** uses puzzles keyed to the current
 calendar date in New York; **Random** creates a fresh seed, and **New random
